@@ -1945,3 +1945,283 @@ describe("Prototype Pollution Protection", function () {
     });
   });
 });
+
+describe("Prototype pollution gadgets in the fetch adapter (CVE-2026-101908)", function () {
+  const pollutedKeys = [
+    "cache",
+    "redirect",
+    "mode",
+    "body",
+    "method",
+    "headers",
+    "dispatcher",
+  ];
+
+  const isFetchSupported =
+    typeof fetch === "function" && typeof Request === "function" && typeof Response === "function";
+
+  let originalFetch;
+
+  function stopFetchServer(server) {
+    return new Promise(function (resolve) {
+      if (!server) {
+        resolve();
+        return;
+      }
+      // fetch keeps idle keep-alive sockets open; drop them so close() returns.
+      if (typeof server.closeAllConnections === "function") {
+        server.closeAllConnections();
+      }
+      server.close(function () {
+        resolve();
+      });
+    });
+  }
+
+  function serverURL(server, path) {
+    return "http://127.0.0.1:" + server.address().port + (path || "/");
+  }
+
+  function captureFetch(onRequest) {
+    globalThis.fetch = function (input) {
+      onRequest(input);
+      return Promise.resolve(new Response("ok"));
+    };
+  }
+
+  beforeEach(function () {
+    if (!isFetchSupported) {
+      this.skip();
+    }
+    originalFetch = globalThis.fetch;
+  });
+
+  afterEach(function () {
+    pollutedKeys.forEach(function (key) {
+      delete Object.prototype[key];
+    });
+
+    if (originalFetch) {
+      globalThis.fetch = originalFetch;
+      originalFetch = undefined;
+    }
+  });
+
+  it("should ignore Request options inherited only from Object.prototype", async function () {
+    let captured;
+
+    pollute("cache", "no-store");
+    pollute("redirect", "manual");
+
+    captureFetch(function (input) {
+      captured = input;
+    });
+
+    const response = await axios.get("http://127.0.0.1:1/safe-request-options", {
+      adapter: "fetch",
+    });
+
+    assert.strictEqual(response.data, "ok");
+    assert.ok(captured instanceof Request);
+    assert.strictEqual(captured.cache, "default");
+    assert.strictEqual(captured.redirect, "follow");
+  });
+
+  it("should not attach a request body inherited from Object.prototype", async function () {
+    let captured;
+
+    pollute("body", "injected-body");
+
+    captureFetch(function (input) {
+      captured = input;
+    });
+
+    const response = await axios.post("http://127.0.0.1:1/safe-request-body", undefined, {
+      adapter: "fetch",
+    });
+
+    assert.strictEqual(response.data, "ok");
+    assert.ok(captured instanceof Request);
+    assert.strictEqual(captured.body, null);
+  });
+
+  it("should still honor own fetchOptions", async function () {
+    let captured;
+
+    captureFetch(function (input) {
+      captured = input;
+    });
+
+    await axios.get("http://127.0.0.1:1/own-fetch-options", {
+      adapter: "fetch",
+      fetchOptions: { cache: "no-store", redirect: "error" },
+    });
+
+    assert.strictEqual(captured.cache, "no-store");
+    assert.strictEqual(captured.redirect, "error");
+  });
+
+  // The following tests go through the runtime's real fetch implementation.
+  // fetch(request) runs the Request constructor again over its init argument,
+  // so the options resolved on the Request must not be overridden by members
+  // inherited from a polluted Object.prototype on the way to the network.
+  it("should follow redirects over the wire when Object.prototype.redirect is polluted", async function () {
+    pollute("redirect", "manual");
+
+    const server = await startServer(function (req, res) {
+      if (req.url === "/start") {
+        res.writeHead(302, { Location: "/final" });
+        res.end();
+        return;
+      }
+      res.end("followed");
+    });
+
+    try {
+      const response = await axios.get(serverURL(server, "/start"), {
+        adapter: "fetch",
+        responseType: "text",
+      });
+
+      assert.strictEqual(response.status, 200);
+      assert.strictEqual(response.data, "followed");
+    } finally {
+      await stopFetchServer(server);
+    }
+  });
+
+  it("should send the resolved method over the wire when Object.prototype.method is polluted", async function () {
+    pollute("method", "DELETE");
+
+    const server = await startServer(function (req, res) {
+      res.end(req.method);
+    });
+
+    try {
+      const response = await axios.get(serverURL(server, "/fetch-wire-method"), {
+        adapter: "fetch",
+        responseType: "text",
+      });
+
+      assert.strictEqual(response.data, "GET");
+    } finally {
+      await stopFetchServer(server);
+    }
+  });
+
+  it("should not send a body inherited from Object.prototype over the wire", async function () {
+    let received;
+
+    pollute("body", "injected-body");
+
+    const server = await startServer(function (req, res) {
+      let data = "";
+      req.setEncoding("utf8");
+      req.on("data", function (chunk) {
+        data += chunk;
+      });
+      req.on("end", function () {
+        received = req.method + ":" + data;
+        res.end("ok");
+      });
+    });
+
+    try {
+      await axios.post(serverURL(server, "/fetch-wire-body"), undefined, {
+        adapter: "fetch",
+        responseType: "text",
+      });
+    } catch (err) {
+      // undici's own response filtering also resolves `body` through
+      // Object.prototype, which is outside axios; only the request sent on
+      // the wire is under test here.
+    } finally {
+      await stopFetchServer(server);
+    }
+
+    assert.strictEqual(received, "POST:");
+  });
+
+  it("should not send headers inherited from Object.prototype over the wire", async function () {
+    pollute("headers", { Authorization: "Bearer POLLUTED" });
+
+    const server = await startServer(function (req, res) {
+      res.end(
+        JSON.stringify({
+          authorization: req.headers.authorization === undefined ? null : req.headers.authorization,
+          good: req.headers["x-good"] === undefined ? null : req.headers["x-good"],
+        })
+      );
+    });
+
+    try {
+      const response = await axios.get(serverURL(server, "/fetch-wire-headers"), {
+        adapter: "fetch",
+        headers: { "X-Good": "yes" },
+        fetchOptions: {},
+        responseType: "text",
+      });
+
+      assert.deepStrictEqual(JSON.parse(response.data), { authorization: null, good: "yes" });
+    } finally {
+      await stopFetchServer(server);
+    }
+  });
+
+  it("should not derive an upload Content-Type from headers inherited from Object.prototype", async function () {
+    if (typeof FormData !== "function") {
+      this.skip();
+    }
+
+    pollute("headers", { "Content-Type": "text/polluted" });
+
+    const server = await startServer(function (req, res) {
+      req.resume();
+      req.on("end", function () {
+        res.end(req.headers["content-type"] || "");
+      });
+    });
+
+    try {
+      const form = new FormData();
+      form.append("field", "value");
+
+      const response = await axios.post(serverURL(server, "/fetch-wire-upload"), form, {
+        adapter: "fetch",
+        responseType: "text",
+        onUploadProgress: function () {},
+      });
+
+      assert.ok(/^multipart\/form-data; ?boundary=/.test(response.data), response.data);
+    } finally {
+      await stopFetchServer(server);
+    }
+  });
+
+  it("should not send the request through a dispatcher inherited from Object.prototype", async function () {
+    let called = false;
+
+    pollute("dispatcher", {
+      dispatch: function () {
+        called = true;
+        throw new Error("polluted dispatcher used");
+      },
+    });
+
+    const server = await startServer(function (req, res) {
+      res.end("ok");
+    });
+
+    try {
+      const response = await axios.get(serverURL(server, "/fetch-wire-dispatcher"), {
+        adapter: "fetch",
+        responseType: "text",
+      });
+
+      assert.strictEqual(called, false);
+      assert.strictEqual(response.data, "ok");
+    } finally {
+      await stopFetchServer(server);
+    }
+  });
+});
