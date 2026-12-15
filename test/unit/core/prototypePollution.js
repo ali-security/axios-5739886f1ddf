@@ -50,6 +50,9 @@ describe("Prototype Pollution Protection", function () {
     delete Object.prototype.headers;
     delete Object.prototype.validateStatus;
     delete Object.prototype.baseURL;
+    delete Object.prototype.responseType;
+    delete Object.prototype.responseEncoding;
+    delete Object.prototype.transitional;
   });
 
   describe("utils.merge", function () {
@@ -674,6 +677,104 @@ describe("Prototype Pollution Protection", function () {
         assert.doesNotThrow(function () {
           validator.assertOptions({ transformRequest: [function () {}] }, {}, true);
         });
+      });
+    });
+  });
+
+  // CVE-2026-42033 (GHSA-pf86-5x62-jrwf): the http adapter destructured
+  // data/lookup/family/responseType/responseEncoding from config and
+  // defaults.transformResponse read this.responseType/this.transitional,
+  // so values inherited from a polluted Object.prototype were honoured.
+  describe("CVE-2026-42033 inherited adapter/transform reads", function () {
+    describe("defaults.transformResponse", function () {
+      it("should ignore Object.prototype.responseType", function () {
+        pollute("responseType", "json");
+        const ctx = { transitional: defaults.transitional };
+        // Non-JSON string body must be returned as-is; a polluted responseType
+        // must not force strict JSON parsing.
+        const result = defaults.transformResponse[0].call(ctx, "plain text");
+        assert.strictEqual(result, "plain text");
+      });
+
+      it("should ignore Object.prototype.transitional", function () {
+        pollute("transitional", { forcedJSONParsing: false, silentJSONParsing: true });
+        const result = defaults.transformResponse[0].call({}, '{"a":1}');
+        assert.deepStrictEqual(result, { a: 1 });
+      });
+
+      it("should still honour an own responseType", function () {
+        assert.throws(function () {
+          defaults.transformResponse[0].call(
+            { transitional: { silentJSONParsing: false, forcedJSONParsing: true }, responseType: "json" },
+            "plain text"
+          );
+        }, function (err) {
+          return err && err.code === "ERR_BAD_RESPONSE";
+        });
+      });
+    });
+
+    describe("http adapter", function () {
+      it("should not use a polluted Object.prototype.responseEncoding", async function () {
+        pollute("responseEncoding", "hex");
+
+        const res = await httpAdapter({
+          url: "data:text/plain;base64,SGVsbG8=",
+          method: "get",
+          headers: {},
+          responseType: "text"
+        });
+
+        assert.strictEqual(res.data, "Hello");
+      });
+
+      it("should not use a polluted Object.prototype.responseType", async function () {
+        pollute("responseType", "stream");
+
+        const res = await httpAdapter({
+          url: "data:text/plain;base64,SGVsbG8=",
+          method: "get",
+          headers: {}
+        });
+
+        assert.ok(Buffer.isBuffer(res.data));
+        assert.strictEqual(res.data.toString(), "Hello");
+      });
+
+      it("should not use a polluted Object.prototype.responseType for http responses", async function () {
+        this.timeout(10000);
+        pollute("responseType", "stream");
+
+        const server = await startServer();
+        const port = server.address().port;
+
+        try {
+          const res = await httpAdapter({
+            url: "http://127.0.0.1:" + port + "/",
+            method: "get",
+            headers: {},
+            proxy: false,
+            maxRedirects: 0
+          });
+          if (res.data && typeof res.data.destroy === "function") {
+            res.data.destroy();
+          }
+          assert.strictEqual(res.data, "ok");
+        } finally {
+          await stopServer(server);
+        }
+      });
+
+      it("should still honour an own responseEncoding", async function () {
+        const res = await httpAdapter({
+          url: "data:text/plain;base64,SGVsbG8=",
+          method: "get",
+          headers: {},
+          responseType: "text",
+          responseEncoding: "hex"
+        });
+
+        assert.strictEqual(res.data, "48656c6c6f");
       });
     });
   });
