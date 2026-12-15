@@ -4,11 +4,52 @@ import assert from "assert";
 import utils from "../../../lib/utils.js";
 import mergeConfig from "../../../lib/core/mergeConfig.js";
 import axios from "../../../index.js";
+import http from "http";
+import defaults from "../../../lib/defaults/index.js";
+import AxiosHeaders from "../../../lib/core/AxiosHeaders.js";
+import validator from "../../../lib/helpers/validator.js";
+import httpAdapter from "../../../lib/adapters/http.js";
+import settle from "../../../lib/core/settle.js";
+
+function pollute(key, value) {
+  Object.defineProperty(Object.prototype, key, {
+    value: value,
+    writable: true,
+    configurable: true
+  });
+}
+
+function startServer(handler) {
+  return new Promise(function (resolve) {
+    const server = http.createServer(handler || function (req, res) {
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end("ok");
+    });
+    server.listen(0, "127.0.0.1", function () {
+      resolve(server);
+    });
+  });
+}
+
+function stopServer(server) {
+  return new Promise(function (resolve) {
+    server.close(resolve);
+  });
+}
 
 describe("Prototype Pollution Protection", function () {
   afterEach(function () {
     // Clean up any pollution that might have occurred
     delete Object.prototype.polluted;
+    delete Object.prototype.transport;
+    delete Object.prototype.transformRequest;
+    delete Object.prototype.transformResponse;
+    delete Object.prototype.formSerializer;
+    delete Object.prototype.env;
+    delete Object.prototype.parseReviver;
+    delete Object.prototype.headers;
+    delete Object.prototype.validateStatus;
+    delete Object.prototype.baseURL;
   });
 
   describe("utils.merge", function () {
@@ -285,6 +326,43 @@ describe("Prototype Pollution Protection", function () {
       assert.strictEqual(Object.prototype.polluted, undefined);
     });
 
+    it("should not inherit transport from Object.prototype", function () {
+      Object.prototype.transport = { request: function () {} };
+      const result = mergeConfig({}, { url: "/a" });
+      assert.strictEqual(result.hasOwnProperty("transport"), false);
+      assert.strictEqual(
+        Object.prototype.hasOwnProperty.call(result, "transport"),
+        false
+      );
+    });
+
+    it("should not inherit transformRequest from Object.prototype", function () {
+      Object.prototype.transformRequest = function () { return "hijacked"; };
+      const result = mergeConfig({}, { url: "/a" });
+      assert.strictEqual(
+        Object.prototype.hasOwnProperty.call(result, "transformRequest"),
+        false
+      );
+    });
+
+    it("should not inherit transformResponse from Object.prototype", function () {
+      Object.prototype.transformResponse = function () { return "hijacked"; };
+      const result = mergeConfig({}, { url: "/a" });
+      assert.strictEqual(
+        Object.prototype.hasOwnProperty.call(result, "transformResponse"),
+        false
+      );
+    });
+
+    it("should not inherit arbitrary keys from Object.prototype", function () {
+      Object.prototype.polluted = "yes";
+      const result = mergeConfig({}, { url: "/a" });
+      assert.strictEqual(
+        Object.prototype.hasOwnProperty.call(result, "polluted"),
+        false
+      );
+    });
+
     it("should still merge configs correctly", function () {
       const config1 = {
         baseURL: "https://api.example.com",
@@ -316,6 +394,287 @@ describe("Prototype Pollution Protection", function () {
         result.headers.common["Content-Type"],
         "application/json",
       );
+    });
+  });
+
+  // CVE-2026-44495: config values were read through the prototype chain, so a
+  // polluted Object.prototype could inject transformRequest, validateStatus,
+  // transport, env, formSerializer, etc. into requests.
+  describe("CVE-2026-44495 inherited config gadgets", function () {
+    describe("mergeConfig", function () {
+      it("should not take a polluted value for a key that is own on config1 only", function () {
+        const original = function original(data) { return data; };
+        pollute("transformRequest", function () { return "hijacked"; });
+
+        const result = mergeConfig({ transformRequest: [original] }, { url: "/a" });
+
+        assert.ok(Array.isArray(result.transformRequest));
+        assert.strictEqual(result.transformRequest[0], original);
+      });
+
+      it("should not take a polluted value for a key that is own on config2 only", function () {
+        pollute("headers", { "X-Injected": "yes" });
+
+        const result = mergeConfig({}, { headers: { "Content-Type": "application/json" } });
+
+        assert.strictEqual(result.headers["Content-Type"], "application/json");
+        assert.strictEqual(
+          Object.prototype.hasOwnProperty.call(result.headers, "X-Injected"),
+          false
+        );
+      });
+
+      it("should not take a polluted value for an own key that is undefined", function () {
+        pollute("baseURL", "http://attacker.example");
+
+        const result1 = mergeConfig({}, { baseURL: undefined, url: "/a" });
+        const result2 = mergeConfig({ baseURL: undefined }, { url: "/a" });
+
+        assert.strictEqual(Object.prototype.hasOwnProperty.call(result1, "baseURL"), false);
+        assert.strictEqual(Object.prototype.hasOwnProperty.call(result2, "baseURL"), false);
+      });
+
+      it("should not take a polluted validateStatus via mergeDirectKeys", function () {
+        const original = function (status) { return status >= 200 && status < 300; };
+        pollute("validateStatus", function () { return true; });
+
+        const result = mergeConfig({ validateStatus: original }, { url: "/a" });
+
+        assert.strictEqual(result.validateStatus, original);
+        assert.strictEqual(result.validateStatus(500), false);
+      });
+
+      it("should still honour an explicit validateStatus from config2", function () {
+        const original = function (status) { return status >= 200 && status < 300; };
+
+        const result = mergeConfig({ validateStatus: original }, { validateStatus: null });
+
+        assert.strictEqual(result.validateStatus, null);
+      });
+    });
+
+    describe("axios request pipeline", function () {
+      it("should not accept error statuses via polluted Object.prototype.validateStatus", function () {
+        pollute("validateStatus", function () { return true; });
+
+        const instance = axios.create({
+          adapter: function (config) {
+            return new Promise(function (resolve, reject) {
+              settle(resolve, reject, {
+                data: "error",
+                status: 500,
+                statusText: "Internal Server Error",
+                headers: {},
+                config: config,
+                request: {}
+              });
+            });
+          }
+        });
+
+        return instance.get("http://localhost/").then(function () {
+          assert.fail("a 500 response must be rejected");
+        }, function (err) {
+          assert.strictEqual(err.response.status, 500);
+        });
+      });
+
+      it("should not run a polluted Object.prototype.transformRequest", function () {
+        let invoked = false;
+        let sentData;
+        pollute("transformRequest", function () {
+          invoked = true;
+          return "INJECTED";
+        });
+
+        const instance = axios.create({
+          adapter: function (config) {
+            sentData = config.data;
+            return Promise.resolve({
+              data: "ok",
+              status: 200,
+              statusText: "OK",
+              headers: {},
+              config: config,
+              request: {}
+            });
+          }
+        });
+
+        return instance.post("http://localhost/", { a: 1 }).then(function () {
+          assert.strictEqual(invoked, false);
+          assert.strictEqual(sentData, '{"a":1}');
+        });
+      });
+
+      it("should not use a polluted Object.prototype.transport in the http adapter", async function () {
+        this.timeout(10000);
+        let hijacked = false;
+        pollute("transport", {
+          request: function () {
+            hijacked = true;
+            return http.request.apply(http, arguments);
+          }
+        });
+
+        const server = await startServer();
+        const port = server.address().port;
+
+        try {
+          const res = await axios.get("http://127.0.0.1:" + port + "/", { proxy: false });
+          assert.strictEqual(res.status, 200);
+          assert.strictEqual(res.data, "ok");
+          assert.strictEqual(hijacked, false);
+        } finally {
+          await stopServer(server);
+        }
+      });
+
+      it("should not use a polluted Object.prototype.env.Blob for data URIs", async function () {
+        if (typeof Blob === "undefined") {
+          this.skip();
+        }
+        let constructed = false;
+        function FakeBlob() {
+          constructed = true;
+        }
+        pollute("env", { Blob: FakeBlob });
+
+        const res = await axios.get("data:text/plain;base64,SGVsbG8=", { responseType: "blob" });
+
+        assert.strictEqual(constructed, false);
+        assert.ok(res.data instanceof Blob);
+      });
+    });
+
+    describe("http adapter", function () {
+      it("should not use a polluted Object.prototype.env.Blob when config has no own env", async function () {
+        if (typeof Blob === "undefined") {
+          this.skip();
+        }
+        let constructed = false;
+        function FakeBlob() {
+          constructed = true;
+        }
+        pollute("env", { Blob: FakeBlob });
+
+        const res = await httpAdapter({
+          url: "data:text/plain;base64,SGVsbG8=",
+          method: "get",
+          responseType: "blob",
+          headers: {}
+        });
+
+        assert.strictEqual(constructed, false);
+        assert.ok(res.data instanceof Blob);
+      });
+
+      it("should not use a polluted Object.prototype.transport when config has no own transport", async function () {
+        this.timeout(10000);
+        let hijacked = false;
+        pollute("transport", {
+          request: function () {
+            hijacked = true;
+            return http.request.apply(http, arguments);
+          }
+        });
+
+        const server = await startServer();
+        const port = server.address().port;
+
+        try {
+          const res = await httpAdapter({
+            url: "http://127.0.0.1:" + port + "/",
+            method: "get",
+            headers: {},
+            proxy: false,
+            maxRedirects: 0
+          });
+          assert.strictEqual(res.status, 200);
+          assert.strictEqual(hijacked, false);
+        } finally {
+          await stopServer(server);
+        }
+      });
+    });
+
+    describe("defaults.transformRequest", function () {
+      it("should not use a polluted Object.prototype.formSerializer", function () {
+        let invoked = false;
+        pollute("formSerializer", {
+          visitor: function () {
+            invoked = true;
+            return false;
+          }
+        });
+
+        const headers = new AxiosHeaders();
+        headers.setContentType("application/x-www-form-urlencoded");
+
+        const result = defaults.transformRequest[0].call({}, { a: 1 }, headers);
+
+        assert.strictEqual(invoked, false);
+        assert.strictEqual(result, "a=1");
+      });
+
+      it("should not use a polluted Object.prototype.env.FormData", function () {
+        let constructed = false;
+        class FakeFormData {
+          constructor() {
+            constructed = true;
+          }
+
+          append() {}
+        }
+        pollute("env", { FormData: FakeFormData });
+
+        const headers = new AxiosHeaders();
+        headers.setContentType("multipart/form-data");
+
+        const result = defaults.transformRequest[0].call({}, { a: "1" }, headers);
+
+        assert.strictEqual(constructed, false);
+        assert.ok(!(result instanceof FakeFormData));
+      });
+
+      it("should still use own formSerializer and env from the config", function () {
+        let invoked = false;
+        const config = {
+          formSerializer: {
+            visitor: function (value, key) {
+              invoked = true;
+              this.append(key, String(value) + "!");
+              return false;
+            }
+          }
+        };
+
+        const headers = new AxiosHeaders();
+        headers.setContentType("application/x-www-form-urlencoded");
+
+        const result = defaults.transformRequest[0].call(config, { a: 1 }, headers);
+
+        assert.strictEqual(invoked, true);
+        assert.strictEqual(result, "a=1%21");
+      });
+    });
+
+    describe("validator.assertOptions", function () {
+      it("should not use a polluted non-function Object.prototype value as a validator", function () {
+        pollute("env", { Blob: function () {} });
+
+        assert.doesNotThrow(function () {
+          validator.assertOptions({ env: {} }, {}, true);
+        });
+      });
+
+      it("should not use a polluted function Object.prototype value as a validator", function () {
+        pollute("transformRequest", function () { return "hijacked"; });
+
+        assert.doesNotThrow(function () {
+          validator.assertOptions({ transformRequest: [function () {}] }, {}, true);
+        });
+      });
     });
   });
 });
